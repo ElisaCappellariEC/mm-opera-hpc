@@ -376,7 +376,8 @@ def main():
         write_vtu(os.path.join(folder, "zones.vtu"), X, nodes, 10,
                   {"sigma_I": y * p_ref, "sigma_vent": y_vent[:C] * p_ref, "sigma_piece": y_piece * p_ref},
                   {"p_ref": p_ref, "sigma_venting": vent["y"] * p_ref if vent else np.nan,
-                   "sigma_matrix": matrix * p_ref if matrix is not None else np.nan})
+                   "sigma_matrix": matrix * p_ref if matrix is not None else np.nan,
+                   "network": float(NETWORK)})  # zones_pv.py: crack files of this run (read on a pvserver too)
         write_vtu(os.path.join(folder, "zones_pores.vtu"), X, bface[on_pore], 5,
                   {"pore": ids[pore_id].astype("<i4"), "sigma_break": y_break[pore_id] * p_ref,
                    "sigma_vent": y_vent[C:][pore_id] * p_ref},
