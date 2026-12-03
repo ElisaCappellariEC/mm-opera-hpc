@@ -26,8 +26,8 @@ set -o pipefail
 PLOT=0      # 1: also plot_bubbles.py on every run
 FORCE=0     # 1: redo the runs already analysed
 SURROGATE=$HOME/mmm/sciantix-official/utilities/HBFF/mmm_surrogate.py
-NFIR_RUN=""  # none: run_NFIR of test_rve_side30_mesh0.15_graded_rfine0.45_delta0.15 is at one pressure (the test of the
-             # unit surrogate until 27/11/2026); the pk surrogate needs a stress-free pk run of the NFIR cubes
+NFIR_RUN=""  # none: run_NFIR of test_rve_side30_mesh0.15_graded_rfine0.45_delta0.15 is at one pressure; the test of
+             # the pk surrogate needs a stress-free pk run of the NFIR cubes
 PYTHON=python3
 STRESSES="bubbles_and_stresses_selected.txt"
 
