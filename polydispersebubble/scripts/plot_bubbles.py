@@ -21,6 +21,11 @@ Stress factor of a pore, p its pressure, p_ref = sum(V p) / sum(V) the volume me
                                      pressures are equal (then s_hat = s_hat_1); otherwise it adds the maxima of the two
                                      runs as if they were at the same point with the same direction (the distance between
                                      the two points is printed)
+    s_hat = sigma                    zero stress solved by MMM: the stress-free states, in the tree <tree>_matrix of the
+                                     cubes (pk_matrix/run_<id>/side<L>_seed<NN>), solved at the hydrostatic strain of their
+                                     eps_hydro.txt that brings <sigma_h> of the run at zero strain to zero; p_m is what is
+                                     left of it (a warning above EPS_FREE). Its mesh_case.txt gives the mesh, not a unit
+                                     run
 A cube without s_hat (no sig_hydro.txt, or a pk cube whose unit run is not solved) is left out.
 A pore breaks when s_hat p > sigma_R. All the pressures scale with the load x = p_ref / sigma_R: a pore breaks at
 x_c = p_ref / (s_hat p), 1 / s_hat at one pressure; FGR = volume of the broken pores / volume of all the pores, a
@@ -68,6 +73,8 @@ D52_FGR = np.array([0.000, 0.329, 0.696, 1.353, 2.427, 3.771, 5.646, 7.589, 11.8
 
 STRESSES, HYDRO = "bubbles_and_stresses_selected.txt", "sig_hydro.txt"
 MESH_CASE = "mesh_case.txt"  # in a pk cube of set_pressures.py: the folder of its unit run (same pores and mesh)
+FREE_SUFFIX = "_matrix"      # tree of the stress-free states of the cubes of a tree: pk -> pk_matrix
+EPS_FREE = 0.01              # |p_m| of a stress-free state above which it is not at zero mean of the matrix
 CASE = re.compile(r"side(?P<side>\d+(?:\.\d+)?)_seed(?P<seed>\d+)(?:_(?P<variant>.+))?$")
 IN_VERDICT = {lv for lv in FGR_LEVELS if VERDICT_LEVELS[0] - 1e-9 <= lv <= VERDICT_LEVELS[1] + 1e-9}
 S_HAT = r"$\hat s$"
@@ -159,16 +166,17 @@ def read_cube(folder):
     R = np.round(table["radius"], 6)
     V = 4.0 / 3.0 * np.pi * R**3
     p_ref = np.sum(V * p) / np.sum(V)  # all the pores: those of the table are those of the bubbles file
+    free = os.path.basename(os.path.dirname(os.path.dirname(os.path.abspath(folder)))).endswith(FREE_SUFFIX)
     unit_folder = None
-    if os.path.isfile(os.path.join(folder, MESH_CASE)):
+    if not free and os.path.isfile(os.path.join(folder, MESH_CASE)):
         with open(os.path.join(folder, MESH_CASE)) as f:
             unit_folder = os.path.normpath(os.path.join(folder, f.readline().strip()))
-    load = "pk" if unit_folder else ("unit" if np.ptp(p) == 0.0 else "mixed")
+    load = "pk" if unit_folder or (free and np.ptp(p) > 0.0) else ("unit" if np.ptp(p) == 0.0 else "mixed")
     max_point = np.column_stack([table[k] for k in "xyz"]) if set("xyz") <= set(table) else None
     cube = {"folder": os.path.basename(folder), "side": side, "seed": int(case["seed"]), "variant": case["variant"],
             "wall": wall, "bulk": bulk, "r_fine": r_fine, "classes": classes, "id": ids, "R": R,
             "V": V, "gap": gap, "gap_R": gap / R, "sigma": sigma, "s_hat": None,
-            "p": p, "p_ref": p_ref, "load": load, "unit": unit_folder, "s_hat_1": None, "max_shift": None,
+            "p": p, "p_ref": p_ref, "load": load, "free": free, "unit": unit_folder, "s_hat_1": None, "max_shift": None,
             # centre of every pore and point of its maximum (x, y, z of MMM), in the order of the rows above
             "centre": centres[[row[i] for i in ids]], "max_point": max_point}
     if not np.isfinite(sigma).all():
@@ -186,6 +194,11 @@ def read_cube(folder):
               "output of another run? s_hat of this cube is suspect")
     p_m = -hydro["Average"][0] / p_ref  # mean hydrostatic stress of the matrix at zero strain, over -p_ref
     cube.update(xi=xi, p_m=p_m)
+    if free:  # already at zero mean of the matrix
+        if abs(p_m) > EPS_FREE:
+            print(f"{folder}: stress-free state with <sigma_h> = {-p_m:.4f} p_ref (|p_m| > {EPS_FREE:g}): s_hat is suspect")
+        cube["s_hat"] = sigma
+        return cube
     if load == "unit":
         cube["s_hat"] = (sigma + p_m) / (1.0 - p_m)
         return cube

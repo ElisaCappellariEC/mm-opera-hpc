@@ -5,10 +5,12 @@
 #   bash analyse_lhs.sh LHS
 #
 # LHS  tree of the hypercube, with the results of MMM in its cubes:
-#          LHS/unit/run_<id>/side<L>_seed<NN>/   bubbles_unit_<id>.txt, summary_unit_<id>.txt (Mérope),
-#                                                bubbles_and_stresses_selected.txt, sig_hydro.txt (MMM)
-#          LHS/pk/run_<id>/side<L>_seed<NN>/     the same with the class pressures, and mesh_case.txt (set_pressures.py)
-# Per run folder (unit first, then pk; a pk run needs the unit run of the same cube, solved):
+#          LHS/pk/run_<id>/side<L>_seed<NN>/         bubbles_pk_<id>.txt, summary_pk_<id>.txt (Mérope, set_pressures.py),
+#                                                    bubbles_and_stresses_selected.txt, sig_hydro.txt (MMM): zero strain
+#          LHS/pk_matrix/run_<id>/side<L>_seed<NN>/  the same cube at zero mean of the matrix (eps_hydro.txt), the
+#                                                    stress-free state: s_hat = sigma
+# Only the run folders of the stress-free trees (<tree>_matrix) are analysed; the runs at zero strain are their inputs.
+# Per run folder:
 #     break_order.py     pores.csv, break_order.txt/png; the output of the script goes to break_order.log
 #     plot_bubbles.py    if PLOT=1: rve_size.txt, rve_fgr.txt/png (plot_bubbles.log). Its exit 1 also means
 #                        "not an RVE" or "mesh not fine", which says little with one cube per run: read the log
@@ -16,7 +18,7 @@
 # unless FORCE=1.
 # Then mmm_surrogate.py --fit (SURROGATE; skipped if the file is not there) on the pores.csv of the runs and of NFIR_RUN
 # (the reference run, kept as the test of the surrogates; left out if it has no pores.csv): it writes next to itself
-# mmm_outputs/surrogate_unit.txt/png, surrogate_pk.txt/png and surrogate_<load>_sciantix.txt (input_hbs_shat.txt).
+# mmm_outputs/surrogate_pk.txt/png and surrogate_pk_sciantix.txt (input_hbs_shat.txt).
 # author: E.Cappellari, POLIMI-CEA 2026
 
 set -o pipefail
@@ -24,7 +26,8 @@ set -o pipefail
 PLOT=0      # 1: also plot_bubbles.py on every run
 FORCE=0     # 1: redo the runs already analysed
 SURROGATE=$HOME/mmm/sciantix-official/utilities/HBFF/mmm_surrogate.py
-NFIR_RUN=$HOME/mmm/results/test_rve_side30_mesh0.15_graded_rfine0.45_delta0.15/run_NFIR
+NFIR_RUN=""  # none: run_NFIR of test_rve_side30_mesh0.15_graded_rfine0.45_delta0.15 is at one pressure (the test of the
+             # unit surrogate until 27/11/2026); the pk surrogate needs a stress-free pk run of the NFIR cubes
 PYTHON=python3
 STRESSES="bubbles_and_stresses_selected.txt"
 
@@ -36,16 +39,19 @@ for f in break_order.py plot_bubbles.py; do
     fi
 done
 if [[ $# -ne 1 || ! -d "$1" ]]; then
-    echo "Usage: bash analyse_lhs.sh LHS   (LHS: tree of the hypercube, with unit/ and pk/)"
+    echo "Usage: bash analyse_lhs.sh LHS   (LHS: tree of the hypercube, with pk/ and pk_matrix/)"
     exit 1
 fi
 LHS=$(cd "$1" && pwd)
 
-# the run folders: unit first, then the others (pk)
-mapfile -t UNIT < <(find "$LHS" -type d -name "run_*" -path "*/unit/*" | sort)
-mapfile -t OTHER < <(find "$LHS" -type d -name "run_*" ! -path "*/unit/*" | sort)
-RUNS=("${UNIT[@]}" "${OTHER[@]}")
-echo "Found ${#RUNS[@]} run folders in $LHS (${#UNIT[@]} unit)."
+# the run folders of the stress-free trees
+mapfile -t TREES < <(find "$LHS" -mindepth 1 -maxdepth 1 -type d -name "*_matrix" | sort)
+if [[ ${#TREES[@]} -eq 0 ]]; then
+    echo "No stress-free tree (*_matrix) in $LHS: give the tree of the hypercube, with pk/ and pk_matrix/."
+    exit 1
+fi
+mapfile -t RUNS < <(for TREE in "${TREES[@]}"; do find "$TREE" -mindepth 1 -maxdepth 1 -type d -name "run_*"; done | sort)
+echo "Found ${#RUNS[@]} run folders in ${#TREES[@]} stress-free trees of $LHS ($(basename -a "${TREES[@]}" | tr '\n' ' '))."
 
 # Runs the script $1 on the run folder $2, output in $2/<name of the script>.log; prints its last line if it fails
 analyse() {
@@ -110,8 +116,8 @@ if [[ ${#FAILED[@]} -gt 0 ]]; then
     printf '    FAILED: %s\n' "${FAILED[@]}"
 fi
 
-# Surrogates of s_hat over the runs (--fit reads pores.csv of every run folder below LHS and of NFIR_RUN; the script
-# tells the load of a run from the pressures of its pores.csv)
+# Surrogates of s_hat over the runs (--fit reads pores.csv of every run folder below the stress-free trees and of
+# NFIR_RUN; the script tells the load of a run from the pressures of its pores.csv)
 READY=()
 for RUN in "${RUNS[@]}"; do
     [[ -s "$RUN/pores.csv" ]] && READY+=("$RUN")
@@ -121,9 +127,9 @@ if [[ ${#READY[@]} -eq 0 ]]; then
 elif [[ ! -f "$SURROGATE" ]]; then
     echo "mmm_surrogate.py not found ($SURROGATE): set SURROGATE at the top of analyse_lhs.sh to fit the surrogates."
 else
-    FOLDERS=("$LHS")
-    [[ -s "$NFIR_RUN/pores.csv" ]] && FOLDERS+=("$NFIR_RUN")
-    echo "mmm_surrogate.py --fit on ${#READY[@]} runs and $((${#FOLDERS[@]} - 1)) reference run (log: $LHS/mmm_surrogate_fit.log)"
+    FOLDERS=("${TREES[@]}")
+    [[ -n "$NFIR_RUN" && -s "$NFIR_RUN/pores.csv" ]] && FOLDERS+=("$NFIR_RUN")
+    echo "mmm_surrogate.py --fit on ${#READY[@]} runs and $((${#FOLDERS[@]} - ${#TREES[@]})) reference run (log: $LHS/mmm_surrogate_fit.log)"
     "$PYTHON" "$SURROGATE" --fit "${FOLDERS[@]}" > "$LHS/mmm_surrogate_fit.log" 2>&1
     STATUS=$?
     if [[ $STATUS -eq 0 ]]; then

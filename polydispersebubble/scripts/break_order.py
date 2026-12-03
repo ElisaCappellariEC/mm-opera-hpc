@@ -270,7 +270,9 @@ def main():
     pores = os.path.join(root, "pores.csv")
     with open(pores, "w") as out:
         out.write(f"# pores of {root} (python3 break_order.py), load {load}: "
-                  + ("s_hat = (sigma + p_m) / (1 - p_m), x_c = 1 / s_hat" if load == "unit" else
+                  + ("s_hat = sigma, MMM at zero mean of the matrix (stress-free state), p_m = what is left of it, "
+                     "x_c = p_ref / (s_hat p)" if cubes[0]["free"] else
+                     "s_hat = (sigma + p_m) / (1 - p_m), x_c = 1 / s_hat" if load == "unit" else
                      "s_hat = sigma + p_m p_ref (1 + s_hat_1) / p, s_hat_1 of the unit run of the same cube, "
                      "x_c = p_ref / (s_hat p)")
                   + "; p_ref = sum(V p) / sum(V); max_shift = distance between the points of the maxima of the run and "
@@ -280,7 +282,8 @@ def main():
         out.write(",".join(names) + "\n")
         for c in cubes:
             k = np.searchsorted(radii, c["R"])
-            s_hat_1 = c["s_hat"] if c["load"] == "unit" else c["s_hat_1"]
+            s_hat_1 = (np.full(len(c["R"]), np.nan) if c["free"] else c["s_hat"] if c["load"] == "unit"
+                       else c["s_hat_1"])
             shift = c["max_shift"] if c["max_shift"] is not None else np.full(len(c["R"]), np.nan)
             for j in range(len(c["R"])):
                 row = [c["folder"], c["seed"], f"{c['side']:g}", c["id"][j], k[j], f"{c['R'][j]:.6f}", f"{c['xi']:.6f}",
