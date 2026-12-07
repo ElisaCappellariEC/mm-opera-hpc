@@ -152,9 +152,14 @@ def main():
     s_wall = np.full(N, np.nan)
     s_wall[[row[int(i)] for i in table["bubble_id"]]] = table["sigma_I_max"] / pbar1
 
-    if field:  # elastic constants from run.log, ligaments and their s_lig from the field, written to LIG_FILE
-        with open(os.path.join(cube, "run.log")) as f:
-            m = re.search(r"Young modulus E = (\S+) GPa, Poisson ratio nu = (\S+) \(T = (\S+) K", f.read())
+    if field:  # elastic constants as MMM prints them, ligaments and their s_lig from the field, written to LIG_FILE
+        m = None  # the line of E, nu, T: in run.log (closure_cube.py) or in the header of eps_hydro.txt (LHS pk_matrix)
+        for name in ("run.log", "eps_hydro.txt"):
+            if m is None and os.path.isfile(os.path.join(cube, name)):
+                with open(os.path.join(cube, name)) as f:
+                    m = re.search(r"Young modulus E = (\S+) GPa, Poisson ratio nu = (\S+) \(T = (\S+) K", f.read())
+        if m is None:
+            raise SystemExit(f"{cube}: no line 'Young modulus E = ...' in run.log or eps_hydro.txt")
         E, nu, T = 1e3 * float(m[1]), float(m[2]), float(m[3])  # MPa, -, K
 
         # periodic Delaunay triangulation of the pore centres: ligaments (i, j, shift of the image of j), i < j
