@@ -172,6 +172,85 @@ def write_vtu(path, points, cells, kind, arrays, field):
         f.write("\n".join(text) + "\n")
 
 
+def mesh_faces(folder, points, tets, side, centre, R):
+    """Mesh of read_field (points, tets) in folder with the nodes merged (closer than TOL side, also across the periodic
+    faces): nodes X, tetrahedra nodes, volumes vol; links, the pairs of tetrahedra sharing a face as (a, b, s: b shifted
+    by s cells is next to a), inside and through the periodic faces (periodic: their number; unpaired: periodic faces
+    left alone); the boundary faces bface, on_pore where they are on a pore, and for those the tetrahedron, the pore and
+    the image of the pore (pore_cell, pore_id, pore_shift)."""
+    N = len(R)
+    keys = np.rint(points / (TOL * side)).astype(np.int64)
+    _, first, node = np.unique(keys, axis=0, return_index=True, return_inverse=True)
+    node = node.ravel()
+    X, nodes = points[first], node[tets]
+    e = X[nodes[:, 1:]] - X[nodes[:, :1]]
+    vol = np.abs(np.einsum("ij,ij->i", e[:, 0], np.cross(e[:, 1], e[:, 2]))) / 6.0
+    C = len(tets)
+
+    faces = np.sort(nodes[:, [[1, 2, 3], [0, 2, 3], [0, 1, 3], [0, 1, 2]]], axis=2).reshape(-1, 3)
+    owner = np.repeat(np.arange(C), 4)
+    _, which, count = np.unique(faces, axis=0, return_inverse=True, return_counts=True)
+    which = which.ravel()
+    if count.max() > 2:
+        raise SystemExit(f"{folder}: a face shared by {count.max()} tetrahedra")
+    order = np.argsort(which, kind="stable")
+    same = which[order][1:] == which[order][:-1]
+    links = [(owner[order][:-1][same], owner[order][1:][same], np.zeros((same.sum(), 3), dtype=int))]
+    out = count[which] == 1
+    bface, bowner = faces[out], owner[out]
+    centroid = X[bface].mean(axis=1)
+    shifts = np.array(list(itertools.product((-1, 0, 1), repeat=3)))
+    images = (centre[None, :, :] + side * shifts[:, None, :]).reshape(-1, 3)
+    _, near = cKDTree(images).query(centroid, k=4)
+    pore = np.full(len(bface), -1)
+    for k in range(near.shape[1]):
+        j = near[:, k]
+        gap = np.abs(np.linalg.norm(X[bface] - images[j][:, None, :], axis=2) - R[j % N][:, None]).max(axis=1)
+        hit = (pore < 0) & (gap < WALL * R[j % N])
+        pore[hit] = j[hit]
+    on_pore = pore >= 0
+    pore_cell, pore_id, pore_shift = bowner[on_pore], pore[on_pore] % N, shifts[pore[on_pore] // N]
+    m = int(round(1.0 / TOL))
+    canon = np.mod(keys[first], m)
+    canon = (canon[:, 0] * m + canon[:, 1]) * m + canon[:, 2]
+    outer = ~on_pore
+    _, pair, n_pair = np.unique(np.sort(canon[bface[outer]], axis=1), axis=0, return_inverse=True,
+                                return_counts=True)
+    pair = pair.ravel()
+    unpaired = int(np.sum(n_pair != 2))
+    order = np.argsort(pair, kind="stable")
+    same = pair[order][1:] == pair[order][:-1]
+    f1, f2 = np.nonzero(outer)[0][order][:-1][same], np.nonzero(outer)[0][order][1:][same]
+    t = np.rint((centroid[f1] - centroid[f2]) / side).astype(int)
+    links.append((bowner[f1], bowner[f2], t))
+    return {"X": X, "nodes": nodes, "vol": vol, "links": links, "periodic": len(f1), "unpaired": unpaired,
+            "bface": bface, "on_pore": on_pore, "pore_cell": pore_cell, "pore_id": pore_id, "pore_shift": pore_shift}
+
+
+def read_field(folder, field=FIELD, name="FirstEigenStress"):
+    """Points, nodal values of the array name (n x components if more than one) and linear tetrahedra of the pieces of
+    the last cycle of field in folder (one piece per MPI process), and the number of pieces of all the cycles."""
+    pieces = sorted(glob.glob(os.path.join(folder, field, "Cycle*", "proc*.vtu")))
+    cycle = os.path.dirname(pieces[-1])
+    points, values, tets = [], [], []
+    for path in (q for q in pieces if os.path.dirname(q) == cycle):
+        vtk = ET.parse(path).getroot()
+        header = "<u8" if vtk.get("header_type") == "UInt64" else "<u4"
+        if vtk.get("compressor") != "vtkZLibDataCompressor":
+            raise SystemExit(f"{path}: zlib-compressed binary arrays expected")
+        piece = vtk.find("UnstructuredGrid/Piece")
+        cells = {a.get("Name"): decode(a, header) for a in piece.find("Cells")}
+        if np.any(cells["types"] != 10) or np.any(np.diff(cells["offsets"]) != 4):
+            raise SystemExit(f"{path}: linear tetrahedra expected")
+        base = sum(len(q) for q in values)
+        points.append(decode(piece.find("Points/DataArray"), header).reshape(-1, 3))
+        array = next(a for a in piece.find("PointData") if a.get("Name") == name)
+        n = int(array.get("NumberOfComponents", "1"))
+        values.append(decode(array, header).reshape(-1, n) if n > 1 else decode(array, header))
+        tets.append(cells["connectivity"].reshape(-1, 4).astype(np.int64) + base)
+    return np.vstack(points), np.concatenate(values), np.vstack(tets), len(pieces)
+
+
 # %% ------------------------------------------------------------------------------------------------------------------
 # Main
 
@@ -204,70 +283,14 @@ def main():
             row = {i: k for k, i in enumerate(ids)}
             y_mmm[[row[int(i)] for i in table["bubble_id"]]] = table["sigma_I_max"] / p_ref
 
-        # %% 2. mesh: the pieces of the last cycle, nodes merged, tetrahedra with the mean of their nodal values ------
-        pieces = sorted(glob.glob(os.path.join(folder, FIELD, "Cycle*", "proc*.vtu")))
-        cycle = os.path.dirname(pieces[-1])
-        points, values, tets = [], [], []
-        for path in (q for q in pieces if os.path.dirname(q) == cycle):
-            vtk = ET.parse(path).getroot()
-            header = "<u8" if vtk.get("header_type") == "UInt64" else "<u4"
-            if vtk.get("compressor") != "vtkZLibDataCompressor":
-                raise SystemExit(f"{path}: zlib-compressed binary arrays expected")
-            piece = vtk.find("UnstructuredGrid/Piece")
-            cells = {a.get("Name"): decode(a, header) for a in piece.find("Cells")}
-            if np.any(cells["types"] != 10) or np.any(np.diff(cells["offsets"]) != 4):
-                raise SystemExit(f"{path}: linear tetrahedra expected")
-            base = sum(len(q) for q in values)
-            points.append(decode(piece.find("Points/DataArray"), header).reshape(-1, 3))
-            values.append(next(decode(a, header) for a in piece.find("PointData") if a.get("Name") == "FirstEigenStress"))
-            tets.append(cells["connectivity"].reshape(-1, 4).astype(np.int64) + base)
-        points, values, tets = np.vstack(points), np.concatenate(values), np.vstack(tets)
-        keys = np.rint(points / (TOL * side)).astype(np.int64)
-        _, first, node = np.unique(keys, axis=0, return_index=True, return_inverse=True)
-        node = node.ravel()
-        X, nodes = points[first], node[tets]
+        # %% 2. mesh: the pieces of the last cycle, nodes merged, tetrahedra with the mean of their nodal values; faces
+        # inside (two tetrahedra), on a pore (which one, which image), periodic (pairs of faces) --------------------------
+        points, values, tets, n_pieces = read_field(folder)
+        msh = mesh_faces(folder, points, tets, side, centre, R)
+        X, nodes, vol, links, bface, on_pore = (msh[q] for q in ("X", "nodes", "vol", "links", "bface", "on_pore"))
+        pore_cell, pore_id, pore_shift = msh["pore_cell"], msh["pore_id"], msh["pore_shift"]
         y = getattr(np, CELL)(values[tets], axis=1) / p_ref
-        e = X[nodes[:, 1:]] - X[nodes[:, :1]]
-        vol = np.abs(np.einsum("ij,ij->i", e[:, 0], np.cross(e[:, 1], e[:, 2]))) / 6.0
         C = len(y)
-
-        # %% 3. faces: inside (two tetrahedra), on a pore (which one, which image), periodic (pairs of faces) ----------
-        faces = np.sort(nodes[:, [[1, 2, 3], [0, 2, 3], [0, 1, 3], [0, 1, 2]]], axis=2).reshape(-1, 3)
-        owner = np.repeat(np.arange(C), 4)
-        _, which, count = np.unique(faces, axis=0, return_inverse=True, return_counts=True)
-        which = which.ravel()
-        if count.max() > 2:
-            raise SystemExit(f"{folder}: a face shared by {count.max()} tetrahedra")
-        order = np.argsort(which, kind="stable")
-        same = which[order][1:] == which[order][:-1]
-        links = [(owner[order][:-1][same], owner[order][1:][same], np.zeros((same.sum(), 3), dtype=int))]
-        out = count[which] == 1
-        bface, bowner = faces[out], owner[out]
-        centroid = X[bface].mean(axis=1)
-        shifts = np.array(list(itertools.product((-1, 0, 1), repeat=3)))
-        images = (centre[None, :, :] + side * shifts[:, None, :]).reshape(-1, 3)
-        _, near = cKDTree(images).query(centroid, k=4)
-        pore = np.full(len(bface), -1)
-        for k in range(near.shape[1]):
-            j = near[:, k]
-            gap = np.abs(np.linalg.norm(X[bface] - images[j][:, None, :], axis=2) - R[j % N][:, None]).max(axis=1)
-            hit = (pore < 0) & (gap < WALL * R[j % N])
-            pore[hit] = j[hit]
-        on_pore = pore >= 0
-        pore_cell, pore_id, pore_shift = bowner[on_pore], pore[on_pore] % N, shifts[pore[on_pore] // N]
-        m = int(round(1.0 / TOL))
-        canon = np.mod(keys[first], m)
-        canon = (canon[:, 0] * m + canon[:, 1]) * m + canon[:, 2]
-        outer = ~on_pore
-        _, pair, n_pair = np.unique(np.sort(canon[bface[outer]], axis=1), axis=0, return_inverse=True,
-                                    return_counts=True)
-        pair = pair.ravel()
-        unpaired = int(np.sum(n_pair != 2))
-        order = np.argsort(pair, kind="stable")
-        same = pair[order][1:] == pair[order][:-1]
-        f1, f2 = np.nonzero(outer)[0][order][:-1][same], np.nonzero(outer)[0][order][1:][same]
-        t = np.rint((centroid[f1] - centroid[f2]) / side).astype(int)
-        links.append((bowner[f1], bowner[f2], t))
         a = np.concatenate([q for l in links for q in (l[0], l[1])])
         b = np.concatenate([q for l in links for q in (l[1], l[0])])
         s = np.concatenate([q for l in links for q in (l[2], -l[2])])
@@ -386,6 +409,7 @@ def main():
         # %% 4b. crack network through the pores (NETWORK) --------------------------------------------------------------
         net = []
         if NETWORK:
+            shifts = np.array(list(itertools.product((-1, 0, 1), repeat=3)))
             # periodic Delaunay triangulation of the centres: the tetrahedra with the centroid in the cell, once each
             points = (centre[None, :, :] + side * shifts[:, None, :]).reshape(-1, 3)
             simp = Delaunay(points).simplices
@@ -488,10 +512,10 @@ def main():
         ok = np.isfinite(y_mmm)
         rho = stats.spearmanr(y_break[ok], y_mmm[ok])[0] if ok.sum() > 2 else np.nan
         lines += ["#", f"# {name}: {N} pores, p_ref = sum(V p) / sum(V) = {p_ref:.6g}, {C} tetrahedra, "
-                       f"{len(pieces)} pieces, nodes merged to {len(X)}",
+                       f"{n_pieces} pieces, nodes merged to {len(X)}",
                   f"#   matrix volume {V_matrix:.4f} um3, cell L^3 - pores {side**3 - Vp.sum():.4f} um3 "
                   f"(ratio {V_matrix / (side**3 - Vp.sum()):.4f}); faces on pores {on_pore.sum()} "
-                  f"(pores reached {len(np.unique(pore_id))}/{N}); periodic faces {2 * len(f1)}, unpaired {unpaired}",
+                  f"(pores reached {len(np.unique(pore_id))}/{N}); periodic faces {2 * msh['periodic']}, unpaired {msh['unpaired']}",
                   f"#   whole matrix: wraps in {full_rank_up} directions; Omega + pores at the end: {full_rank}; merge "
                   f"trees vs passes: levels with other vented pores {bad_vent}, largest gap in the pieces "
                   f"{100 * bad_piece:.2g} % of the matrix",
