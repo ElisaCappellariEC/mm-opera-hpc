@@ -6,7 +6,7 @@ Venting and fragmentation of one MMM cube by the model of results/vent_frag/READ
 3. Venting load f_v = (sigma_R + P_h) / (pbar1 s_c) at SIGMA_R for every confinement of P_HS (the network of the cube is the same), the load at which the first wall reaches SIGMA_R, and the strength that puts f_v at the pores of the NFIR disc (F_NFIR). At every f_v, the long crack in the mean field, no pore vented: cut pores per area nu_k = 2 N_k R_k, psi = sum nu_k V_k, eta_A = sum nu_k n_k (n_k from the hard-sphere EoS of SCIANTIX at p_k + 2 gamma / R_k + P_h); u(a) from rho = eta_A / (psi + beta u a / pi), u = P_EoS(rho, T) - P_h; K_I = 2 u sqrt(a / pi). a_c = first a with K_I >= K_high, a_arr = where it falls below again (P_h > 0); a_c0 = pi / 4 (K_high / u(0))^2 without dilution; G_inf = 3/4 k_B T eta_A (P_h = 0). Window below the threshold where the finite clusters reach a_c, |B - B_c| / B_c = (lambda / a_c)^(1 / NU_P). A nucleus at depth y from a free surface cuts a fragment when its crack starts and reaches the surface, a_c <= y <= a_arr: F_frag = max(0, min(a_arr, H) - a_c) / H (0 without a_c), for the representative distance H to a free surface.
 4. Load path at SIGMA_R: broken ligaments per pore, vented share of the gas, plus the gas of the fragmented volume for the distance H to a free surface.
 
-Prints the summary at SIGMA_R. Writes OUT = <tree>/vent_frag/run_<id>/side<L>_seed<NN>: LIG_FILE (the ligaments and their s_lig, the only data taken from the field), vent_frag.png (the chain at SIGMA_R for the confinements P_FIG: network, long crack, depths of the layer that vent or fragment, released gas against f).
+Prints the summary at SIGMA_R. Writes OUT = <tree>/vent_frag/run_<id>/side<L>_seed<NN>: LIG_FILE (the ligaments and their s_lig, the only data taken from the field), vent_frag.png (the chain at SIGMA_R for the confinements P_FIG: network, long crack, depths of the layer that vent or fragment, released gas against f), vent_frag_pores.vtu and vent_frag_ligaments.vtu (the network with the levels at which pores and ligaments break and vent, for vent_frag_pv.py in ParaView).
 Usage: python3 vent_frag.py [CUBE]   (CUBE: a cube with every pore at the pressure c_dp / R_k of the closure: pk_matrix of the LHS, or pk_closure_matrix of closure_cube.py for older pk_matrix trees; with the field TestCaseBubble (stress tensor), or without it and with OUT/LIG_FILE copied from a run where the field is: then only the text files of the cube are read)
 
 @author E. Cappellari
@@ -407,6 +407,28 @@ def main():
     fig.suptitle(f"{os.path.basename(run)} {os.path.basename(cube)}: venting and fragmentation from the MMM field")
     fig.tight_layout()
     fig.savefig(os.path.join(out, "vent_frag.png"), dpi=150)
+
+    # %% 7. network for ParaView (vent_frag_pv.py): pores and ligaments with the breaking level at which they change state
+    # At the load f, P_h, sigma_R the level is t = (sigma_R + P_h) / (f pbar1): a ligament is broken when s_lig >= t, a pore
+    # is in a cluster of broken ligaments when s_break >= t, vented (its cluster wraps the cell) when s_vent >= t
+    net = np.flatnonzero(~cut)  # ligaments of the network
+    s_vent = np.zeros(N)  # level t at which the cluster of the pore first wraps the cell (0: never)
+    s_vent[np.isfinite(W)] = t_step[W[np.isfinite(W)].astype(int)]
+    s_break = np.zeros(N)  # largest s_lig of the ligaments of the pore (0: none above 0)
+    for end in (lig_i[net], lig_j[net]):
+        np.maximum.at(s_break, end, np.maximum(s_lig[net], 0.0))
+    info = {"pbar1": pbar1, "s_c": s_c, "side": side, "sigma_R": SIGMA_R}
+    zn.write_vtu(os.path.join(out, "vent_frag_pores.vtu"), centre, np.arange(N)[:, None], 1,  # one vertex per pore centre
+                 {"id": ids.astype(np.int64), "R": R, "class": k_of.astype(np.int64), "s_break": s_break, "s_vent": s_vent},
+                 info)
+    half = 0.5 * (centre[lig_j[net]] + side * np.array(lig_s)[net] - centre[lig_i[net]])  # half of the way to the image of j
+    n = len(net)  # every ligament = two lines, from each centre to the middle: drawn next to the cell when it crosses a face
+    zn.write_vtu(os.path.join(out, "vent_frag_ligaments.vtu"),
+                 np.concatenate([centre[lig_i[net]], centre[lig_i[net]] + half, centre[lig_j[net]], centre[lig_j[net]] - half]),
+                 np.concatenate([np.column_stack([np.arange(n), n + np.arange(n)]),
+                                 np.column_stack([2 * n + np.arange(n), 3 * n + np.arange(n)])]), 3,
+                 {"id_i": np.tile(ids[lig_i[net]], 2).astype(np.int64), "id_j": np.tile(ids[lig_j[net]], 2).astype(np.int64),
+                  "s_lig": np.tile(s_lig[net], 2), "s_vent": np.tile(s_vent[lig_i[net]], 2)}, info)
 
     print(f"written {out}")
 
